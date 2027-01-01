@@ -1,7 +1,8 @@
-"""Standalone Telegram recording bot using Pyrogram and inline <tg-emoji> tags."""
+"""Standalone Telegram recording bot using Pyrogram/Pyrofork with inline <tg-emoji> support."""
 
 import asyncio
 import html
+import inspect
 import json
 import logging
 import os
@@ -15,8 +16,13 @@ import urllib.request
 from urllib.parse import urljoin, urlparse
 
 from pyrogram import Client, filters
-from pyrogram.enums import ParseMode
-from pyrogram.types import CallbackQuery, InlineKeyboardButton, InlineKeyboardMarkup
+from pyrogram.enums import MessageEntityType, ParseMode
+from pyrogram.types import (
+    CallbackQuery,
+    InlineKeyboardButton,
+    InlineKeyboardMarkup,
+    MessageEntity,
+)
 
 logging.basicConfig(
     level=logging.INFO,
@@ -59,6 +65,108 @@ USER_TASK_EVENTS = {}
 ACTIVE_TASKS = {}
 USER_THUMBNAILS = {}
 BANNED_USERS = set()
+
+_TG_EMOJI_RE = re.compile(
+    r'<tg-emoji\s+emoji-id=["\'](\d+)["\']\s*>(.*?)</tg-emoji>',
+    flags=re.DOTALL | re.IGNORECASE,
+)
+
+
+def _utf16_len(text: str) -> int:
+    return len(text.encode("utf-16-le")) // 2
+
+
+def _extract_custom_emoji_entities(html_text: str):
+    """Convert inline <tg-emoji> tags into plain text + Pyrogram CUSTOM_EMOJI entities."""
+    entities = []
+    out = []
+    pos = 0
+
+    for match in _TG_EMOJI_RE.finditer(html_text):
+        before = html_text[pos:match.start()]
+        plain_before = html.unescape(re.sub(r"<[^>]+>", "", before))
+        out.append(plain_before)
+
+        emoji_id = int(match.group(1))
+        inner = html.unescape(re.sub(r"<[^>]+>", "", match.group(2))) or "😀"
+
+        offset = _utf16_len("".join(out))
+        length = _utf16_len(inner)
+        entities.append(
+            MessageEntity(
+                type=MessageEntityType.CUSTOM_EMOJI,
+                offset=offset,
+                length=length,
+                custom_emoji_id=emoji_id,
+            )
+        )
+        out.append(inner)
+        pos = match.end()
+
+    tail = html_text[pos:]
+    plain_tail = html.unescape(re.sub(r"<[^>]+>", "", tail))
+    out.append(plain_tail)
+    return "".join(out), entities
+
+
+def _supports_entities_kwarg(func) -> bool:
+    try:
+        return "entities" in inspect.signature(func).parameters
+    except Exception:
+        return False
+
+
+async def send_styled_text(client, chat_id, html_text: str, reply_markup=None, reply_to_message_id=None):
+    plain_text, emoji_entities = _extract_custom_emoji_entities(html_text)
+    kwargs = {"reply_markup": reply_markup}
+    if reply_to_message_id:
+        kwargs["reply_to_message_id"] = reply_to_message_id
+
+    if emoji_entities and _supports_entities_kwarg(client.send_message):
+        try:
+            return await client.send_message(
+                chat_id=chat_id,
+                text=plain_text,
+                entities=emoji_entities,
+                **kwargs,
+            )
+        except Exception:
+            log.debug("Falling back to HTML parse_mode for send_message", exc_info=True)
+
+    return await client.send_message(
+        chat_id=chat_id,
+        text=html_text,
+        parse_mode=ParseMode.HTML,
+        **kwargs,
+    )
+
+
+async def edit_styled_text(client, message, html_text: str, reply_markup=None):
+    plain_text, emoji_entities = _extract_custom_emoji_entities(html_text)
+    if emoji_entities and _supports_entities_kwarg(message.edit_text):
+        try:
+            return await message.edit_text(
+                plain_text,
+                entities=emoji_entities,
+                reply_markup=reply_markup,
+            )
+        except Exception:
+            log.debug("Falling back to HTML parse_mode for edit_text", exc_info=True)
+
+    try:
+        return await message.edit_text(
+            html_text,
+            parse_mode=ParseMode.HTML,
+            reply_markup=reply_markup,
+        )
+    except TypeError:
+        return await client.edit_message_text(
+            chat_id=message.chat.id,
+            message_id=message.id,
+            text=html_text,
+            parse_mode=ParseMode.HTML,
+            reply_markup=reply_markup,
+        )
 
 
 def _db_connect():
@@ -153,10 +261,7 @@ def human_bytes(num_bytes: int) -> str:
 
 
 def _parse_duration(value: str, max_seconds: int = MAX_RECORD_SECONDS) -> int:
-    try:
-        parts = [int(part) for part in value.split(":")]
-    except (TypeError, ValueError):
-        raise ValueError("Invalid duration")
+    parts = [int(part) for part in value.split(":")]
     if len(parts) == 3:
         hours, minutes, seconds = parts
         if minutes > 59 or seconds > 59:
@@ -195,24 +300,18 @@ def _format_eta(seconds: float) -> str:
     total = int(seconds)
     h, rem = divmod(total, 3600)
     m, s = divmod(rem, 60)
-    if h > 0:
-        return f"{h:02d}:{m:02d}:{s:02d}"
-    return f"{m:02d}:{s:02d}"
+    return f"{h:02d}:{m:02d}:{s:02d}" if h > 0 else f"{m:02d}:{s:02d}"
 
 
 def _build_hexagon_bar(percent: float, length: int = 12) -> str:
     clamped = max(0.0, min(100.0, float(percent)))
-    filled = int(round((clamped / 100.0) * length))
-    filled = max(0, min(length, filled))
+    filled = max(0, min(length, int(round((clamped / 100.0) * length))))
     return ("⬢" * filled) + ("⬡" * (length - filled))
 
 
 def _normalize_footer_html(footer_text: str = "") -> str:
     heart = '<tg-emoji emoji-id="6147539230823292517">❤️</tg-emoji>'
-    default_footer = (
-        f"\n\n<b>Powered by Anujith &amp; Vishnu</b> {heart}\n"
-        "@Allu_Otts"
-    )
+    default_footer = f"\n\n<b>Powered by Anujith &amp; Vishnu</b> {heart}\n@Allu_Otts"
     if not footer_text:
         return default_footer
     cleaned = re.sub(r"</?blockquote[^>]*>", "", footer_text, flags=re.I)
@@ -221,9 +320,7 @@ def _normalize_footer_html(footer_text: str = "") -> str:
     cleaned = cleaned.replace("❤️", heart)
     cleaned = re.sub(r"&(?!amp;|lt;|gt;|quot;|#\d+;|#x[0-9a-fA-F]+;)", "&amp;", cleaned)
     cleaned = cleaned.strip()
-    if not cleaned or cleaned == "@Allu_Otts":
-        return default_footer
-    return f"\n\n{cleaned}"
+    return default_footer if (not cleaned or cleaned == "@Allu_Otts") else f"\n\n{cleaned}"
 
 
 def _build_video_caption(
@@ -251,19 +348,6 @@ def _build_video_caption(
         f'<tg-emoji emoji-id="5967456680940671207">🗃</tg-emoji> Size: <code>{html.escape(size_text)}</code>'
         f"{footer}"
     )
-
-
-async def _safe_edit_html(client, message, text: str, reply_markup=None):
-    try:
-        return await message.edit_text(text, parse_mode=ParseMode.HTML, reply_markup=reply_markup)
-    except TypeError:
-        return await client.edit_message_text(
-            chat_id=message.chat.id,
-            message_id=message.id,
-            text=text,
-            parse_mode=ParseMode.HTML,
-            reply_markup=reply_markup,
-        )
 
 
 def _save_playlist(title: str, url: str, added_by: int) -> int:
@@ -373,18 +457,15 @@ def get_video_info(video_path: str):
     if not shutil.which("ffprobe"):
         return duration, width, height
     cmd = [
-        "ffprobe", "-v", "error",
-        "-select_streams", "v:0",
+        "ffprobe", "-v", "error", "-select_streams", "v:0",
         "-show_entries", "stream=width,height:format=duration",
-        "-of", "json",
-        video_path,
+        "-of", "json", video_path,
     ]
     try:
         res = subprocess.run(cmd, capture_output=True, timeout=20)
         if res.returncode == 0:
             data = json.loads(res.stdout.decode("utf-8", "ignore") or "{}")
-            fmt = data.get("format") or {}
-            duration = int(float(fmt.get("duration") or 0))
+            duration = int(float((data.get("format") or {}).get("duration") or 0))
             streams = data.get("streams") or []
             if streams:
                 width = int(streams[0].get("width") or 0)
@@ -401,12 +482,9 @@ def _extract_thumbnail(video_path: str, seek_seconds: int = THUMB_SEEK_SECONDS):
     for ss in [max(1, int(seek_seconds)), 0]:
         cmd = [
             "ffmpeg", "-y", "-hide_banner", "-loglevel", "error",
-            "-ss", str(ss),
-            "-i", video_path,
-            "-frames:v", "1",
+            "-ss", str(ss), "-i", video_path, "-frames:v", "1",
             "-vf", "scale=640:-1:force_original_aspect_ratio=decrease",
-            "-q:v", "2",
-            thumb_path,
+            "-q:v", "2", thumb_path,
         ]
         try:
             res = subprocess.run(cmd, capture_output=True, timeout=30)
@@ -450,14 +528,10 @@ def _channel_list_keyboard(token: str, rows, page: int) -> InlineKeyboardMarkup:
     keyboard = []
     for row in visible:
         channel_id = row["id"]
-        name = row["name"]
-        group = row["group_title"]
-        label = f"🆔 {channel_id} — {name}"
-        if group:
-            label += f" [{group}]"
-        keyboard.append(
-            [InlineKeyboardButton(label[:60], callback_data=f"cl|s|{token}|{channel_id}")]
-        )
+        label = f"🆔 {channel_id} — {row['name']}"
+        if row["group_title"]:
+            label += f" [{row['group_title']}]"
+        keyboard.append([InlineKeyboardButton(label[:60], callback_data=f"cl|s|{token}|{channel_id}")])
 
     total_pages = max(1, (len(rows) + CHANNELS_PER_PAGE - 1) // CHANNELS_PER_PAGE)
     nav = []
@@ -473,9 +547,7 @@ def _channel_list_keyboard(token: str, rows, page: int) -> InlineKeyboardMarkup:
 
 
 def _cancel_keyboard(user_id: int, task_id: str, label: str = "✖️ Cancel Recording") -> InlineKeyboardMarkup:
-    return InlineKeyboardMarkup(
-        [[InlineKeyboardButton(label, callback_data=f"cancel_rec_{user_id}_{task_id}")]]
-    )
+    return InlineKeyboardMarkup([[InlineKeyboardButton(label, callback_data=f"cancel_rec_{user_id}_{task_id}")]])
 
 
 async def _terminate_process(process):
@@ -514,41 +586,29 @@ def _cleanup_task_files(state: dict):
 
 async def _force_cancel_state(state: dict):
     state["cancelled"] = True
-    cancel_event = state.get("event")
-    if cancel_event:
+    if state.get("event"):
         try:
-            cancel_event.set()
+            state["event"].set()
         except Exception:
             log.exception("Could not signal recording cancellation")
     await _terminate_process(state.get("process"))
 
     current = asyncio.current_task()
-    upload_task = state.get("upload_task")
-    if upload_task and upload_task is not current and not upload_task.done():
-        upload_task.cancel()
-        try:
-            await asyncio.wait_for(asyncio.gather(upload_task, return_exceptions=True), timeout=5)
-        except asyncio.TimeoutError:
-            log.warning("Upload task did not stop promptly after cancellation")
-
-    worker_task = state.get("worker_task")
-    if worker_task and worker_task is not current and not worker_task.done():
-        worker_task.cancel()
-        try:
-            await asyncio.wait_for(asyncio.gather(worker_task, return_exceptions=True), timeout=5)
-        except asyncio.TimeoutError:
-            log.warning("Recording worker did not stop promptly after cancellation")
-
+    for key in ("upload_task", "worker_task"):
+        task = state.get(key)
+        if task and task is not current and not task.done():
+            task.cancel()
+            try:
+                await asyncio.wait_for(asyncio.gather(task, return_exceptions=True), timeout=5)
+            except asyncio.TimeoutError:
+                log.warning("%s did not stop promptly after cancellation", key)
     _cleanup_task_files(state)
 
 
 def _data_prefix_filter(prefix: str):
     if hasattr(filters, "create"):
-        return filters.create(
-            lambda _, __, q: bool(getattr(q, "data", None) and str(q.data).startswith(prefix))
-        )
-    escaped = re.escape(prefix)
-    return filters.regex(rf"^{escaped}")
+        return filters.create(lambda _, __, q: bool(getattr(q, "data", None) and str(q.data).startswith(prefix)))
+    return filters.regex(rf"^{re.escape(prefix)}")
 
 
 def is_admin(uid: int) -> bool:
@@ -613,8 +673,7 @@ def has_rec_access(user_id: int) -> bool:
     if has_active_premium(uid):
         return True
     with _db_connect() as conn:
-        row = conn.execute("SELECT 1 FROM rec_premium_users WHERE user_id=?", (uid,)).fetchone()
-        return row is not None
+        return conn.execute("SELECT 1 FROM rec_premium_users WHERE user_id=?", (uid,)).fetchone() is not None
 
 
 async def is_user_in_force_sub_channel(client, user_id: int) -> bool:
@@ -622,8 +681,7 @@ async def is_user_in_force_sub_channel(client, user_id: int) -> bool:
         return True
     try:
         member = await client.get_chat_member(FORCE_SUB_CHANNEL, user_id)
-        status = str(getattr(member, "status", "")).lower()
-        return status not in ("left", "banned", "kicked")
+        return str(getattr(member, "status", "")).lower() not in ("left", "banned", "kicked")
     except Exception:
         return True
 
@@ -636,23 +694,27 @@ async def check_access(client, message, require_rec: bool = True) -> bool:
     if is_admin(uid):
         return True
     if uid in BANNED_USERS:
-        await message.reply_text(
+        await send_styled_text(
+            client,
+            message.chat.id,
             '<tg-emoji emoji-id="5240241223632954241">🚫</tg-emoji> You are not allowed to use this bot.',
-            parse_mode=ParseMode.HTML,
+            reply_to_message_id=message.id,
         )
         return False
     if FORCE_SUB_CHANNEL and not await is_user_in_force_sub_channel(client, uid):
-        await message.reply_text(
+        await send_styled_text(
+            client,
+            message.chat.id,
             f'<tg-emoji emoji-id="5197288647275071607">🛡</tg-emoji> <b>Join Our Channel First!</b>\n\n'
             f"You must join @{html.escape(FORCE_SUB_CHANNEL)} to use this bot.",
-            parse_mode=ParseMode.HTML,
             reply_markup=InlineKeyboardMarkup(
                 [[InlineKeyboardButton("📢 Update Channel", url=f"https://t.me/{FORCE_SUB_CHANNEL}")]]
             ),
+            reply_to_message_id=message.id,
         )
         return False
     if require_rec and not has_rec_access(uid):
-        await message.reply_text(NO_SUB_MESSAGE, parse_mode=ParseMode.HTML)
+        await send_styled_text(client, message.chat.id, NO_SUB_MESSAGE, reply_to_message_id=message.id)
         return False
     return True
 
@@ -669,15 +731,19 @@ async def run_recording_job(
     headers: str = "",
 ):
     if not is_admin(user_id) and ACTIVE_TASKS.get(user_id, 0) >= MAX_USER_TASKS:
-        await message.reply_text(
-            f'<tg-emoji emoji-id="5386367538735104399">⌛</tg-emoji> Task limit reached! You can run at most {MAX_USER_TASKS} recording tasks at once.',
-            parse_mode=ParseMode.HTML,
+        await send_styled_text(
+            client,
+            message.chat.id,
+            f'<tg-emoji emoji-id="5386367538735104399">⌛</tg-emoji> Task limit reached! Max {MAX_USER_TASKS} tasks.',
+            reply_to_message_id=message.id,
         )
         return
     if not shutil.which("ffmpeg"):
-        await message.reply_text(
+        await send_styled_text(
+            client,
+            message.chat.id,
             '<tg-emoji emoji-id="5465665476971471368">❌</tg-emoji> FFmpeg is not installed on the server.',
-            parse_mode=ParseMode.HTML,
+            reply_to_message_id=message.id,
         )
         return
 
@@ -708,21 +774,23 @@ async def run_recording_job(
         return bool(state["cancelled"] or task_cancelled(user_id) or task_event.is_set())
 
     try:
-        status = await message.reply_text(
+        status = await send_styled_text(
+            client,
+            message.chat.id,
             f'<tg-emoji emoji-id="5852753450382659113">🔴</tg-emoji> <b>Recording Starting...</b>\n'
             f'<tg-emoji emoji-id="5375464961822695044">🎬</tg-emoji> Title: <code>{html.escape(title)}</code>\n'
             f'<tg-emoji emoji-id="5839354140261619193">🛜</tg-emoji> Channel: <code>{html.escape(channel_name)}</code> (<code>{html.escape(str(channel_id))}</code>)\n'
             f'<tg-emoji emoji-id="5382194935057372936">⏱</tg-emoji> Duration: <code>{_format_duration(seconds)}</code>\n\n'
             f'<tg-emoji emoji-id="5440621591387980068">🔜</tg-emoji> Connecting to stream...',
-            parse_mode=ParseMode.HTML,
             reply_markup=_cancel_keyboard(user_id, task_id),
+            reply_to_message_id=message.id,
         )
         state["status_msg"] = status
 
         if is_cancelled():
             raise asyncio.CancelledError()
 
-        await _safe_edit_html(
+        await edit_styled_text(
             client,
             status,
             f'<tg-emoji emoji-id="5852753450382659113">🔴</tg-emoji> <b>Recording in progress...</b>\n'
@@ -741,19 +809,15 @@ async def run_recording_job(
         if headers:
             command += ["-headers", headers.rstrip("\r\n") + "\r\n"]
         command += [
-            "-i", stream_url,
-            "-t", str(seconds),
+            "-i", stream_url, "-t", str(seconds),
             "-map", "0:v:0", "-map", "0:a?",
             "-c:v", "copy", "-c:a", "aac", "-b:a", "128k",
-            "-avoid_negative_ts", "make_zero",
-            "-movflags", "+faststart",
+            "-avoid_negative_ts", "make_zero", "-movflags", "+faststart",
             output_path,
         ]
 
         process = await asyncio.create_subprocess_exec(
-            *command,
-            stdout=asyncio.subprocess.DEVNULL,
-            stderr=asyncio.subprocess.PIPE,
+            *command, stdout=asyncio.subprocess.DEVNULL, stderr=asyncio.subprocess.PIPE
         )
         state["process"] = process
 
@@ -774,8 +838,7 @@ async def run_recording_job(
         if is_cancelled():
             raise asyncio.CancelledError()
         if process.returncode != 0:
-            detail = stderr.decode("utf-8", "ignore").strip()[-900:]
-            raise RuntimeError(detail or f"FFmpeg exited with code {process.returncode}")
+            raise RuntimeError(stderr.decode("utf-8", "ignore").strip()[-900:] or f"FFmpeg exited with code {process.returncode}")
         raise_if_task_cancelled(user_id)
 
         if not os.path.isfile(output_path) or os.path.getsize(output_path) < 1024:
@@ -794,7 +857,7 @@ async def run_recording_job(
 
             part_size = os.path.getsize(part_path)
             part_duration = max(1, recorded_duration // total_parts)
-            caption = _build_video_caption(
+            caption_html = _build_video_caption(
                 title=title,
                 channel_name=channel_name,
                 channel_id=channel_id,
@@ -804,6 +867,7 @@ async def run_recording_job(
                 total_parts=total_parts if total_parts > 1 else None,
                 footer_text=_normalize_footer_html(),
             )
+            caption_plain, caption_entities = _extract_custom_emoji_entities(caption_html)
 
             thumb_path = USER_THUMBNAILS.get(user_id)
             if not thumb_path or not os.path.isfile(thumb_path):
@@ -838,7 +902,7 @@ async def run_recording_job(
                     f'<tg-emoji emoji-id="5386367538735104399">⌛</tg-emoji> ETA: <code>{_format_eta(eta)}</code>'
                 )
                 try:
-                    await _safe_edit_html(
+                    await edit_styled_text(
                         client,
                         status,
                         text,
@@ -847,18 +911,29 @@ async def run_recording_job(
                 except Exception:
                     pass
 
-            upload_coro = client.send_video(
-                chat_id=message.chat.id,
-                video=part_path,
-                caption=caption,
-                parse_mode=ParseMode.HTML,
-                duration=part_duration,
-                width=width or 0,
-                height=height or 0,
-                thumb=valid_thumb,
-                supports_streaming=True,
-                progress=upload_progress,
-            )
+            send_video_kwargs = {
+                "chat_id": message.chat.id,
+                "video": part_path,
+                "duration": part_duration,
+                "width": width or 0,
+                "height": height or 0,
+                "thumb": valid_thumb,
+                "supports_streaming": True,
+                "progress": upload_progress,
+            }
+            if caption_entities and _supports_entities_kwarg(client.send_video):
+                upload_coro = client.send_video(
+                    caption=caption_plain,
+                    caption_entities=caption_entities,
+                    **send_video_kwargs,
+                )
+            else:
+                upload_coro = client.send_video(
+                    caption=caption_html,
+                    parse_mode=ParseMode.HTML,
+                    **send_video_kwargs,
+                )
+
             upload_task = asyncio.create_task(upload_coro)
             state["upload_task"] = upload_task
             try:
@@ -892,11 +967,11 @@ async def run_recording_job(
             )
             if state["status_msg"]:
                 try:
-                    await _safe_edit_html(client, state["status_msg"], error_text, reply_markup=None)
+                    await edit_styled_text(client, state["status_msg"], error_text, reply_markup=None)
                 except Exception:
                     pass
             else:
-                await message.reply_text(error_text, parse_mode=ParseMode.HTML)
+                await send_styled_text(client, message.chat.id, error_text, reply_to_message_id=message.id)
         log.exception("Recording task %s failed for user %s", task_id, user_id)
     finally:
         await _terminate_process(state.get("process"))
@@ -919,87 +994,92 @@ def create_bot() -> Client:
 
     @app.on_message(filters.command("start") & (filters.private | filters.group))
     async def start_cmd(client, message):
-        await message.reply_text(
+        await send_styled_text(
+            client,
+            message.chat.id,
             '<tg-emoji emoji-id="5890744068203352126">📷</tg-emoji> <b>Recording Bot Ready!</b>\n\n'
             "Commands:\n"
             "• <code>/Channel_list NAME</code>\n"
             "• <code>/liverecord CHANNEL_ID HH:MM:SS Title</code>\n"
             "• <code>/record URL HH:MM:SS Title</code>\n"
             "• <code>/addplaylist URL</code> (Admin)",
-            parse_mode=ParseMode.HTML,
+            reply_to_message_id=message.id,
         )
 
     @app.on_message(filters.command(["record", "rec", "recording"]) & (filters.private | filters.group))
     async def record_command(client, message):
         if not await check_access(client, message, require_rec=True):
             return
-        user_id = message.from_user.id
         parts = (message.text or "").strip().split(maxsplit=3)
         if len(parts) < 4:
-            await message.reply_text(
+            await send_styled_text(
+                client,
+                message.chat.id,
                 '<tg-emoji emoji-id="5890744068203352126">📷</tg-emoji> M3U8 Recording\n\n'
                 "Usage:\n/record URL DURATION TITLE\n\n"
-                "Example:\n/record https://example.com/playlist.m3u8 00:00:10 test\n\n"
-                '<tg-emoji emoji-id="5382194935057372936">⏱</tg-emoji> Duration format: HH:MM:SS\n'
-                "Maximum recording duration: 01:00:00",
-                parse_mode=ParseMode.HTML,
+                '<tg-emoji emoji-id="5382194935057372936">⏱</tg-emoji> Max: 01:00:00',
+                reply_to_message_id=message.id,
             )
             return
 
         url, duration_text, title = parts[1], parts[2], _safe_title(parts[3])
         parsed = urlparse(url)
         if parsed.scheme not in ("http", "https") or not parsed.hostname:
-            await message.reply_text(
-                '<tg-emoji emoji-id="5465665476971471368">❌</tg-emoji> Please provide a valid public HTTP(S) M3U8/stream URL.',
-                parse_mode=ParseMode.HTML,
+            await send_styled_text(
+                client,
+                message.chat.id,
+                '<tg-emoji emoji-id="5465665476971471368">❌</tg-emoji> Provide a valid HTTP(S) URL.',
+                reply_to_message_id=message.id,
             )
             return
         try:
             seconds = _parse_duration(duration_text, max_seconds=MAX_URL_RECORD_SECONDS)
         except ValueError:
-            await message.reply_text(
-                '<tg-emoji emoji-id="5465665476971471368">❌</tg-emoji> Invalid duration. Use <code>HH:MM:SS</code> (max <code>01:00:00</code>).',
-                parse_mode=ParseMode.HTML,
+            await send_styled_text(
+                client,
+                message.chat.id,
+                '<tg-emoji emoji-id="5465665476971471368">❌</tg-emoji> Invalid duration (max 01:00:00).',
+                reply_to_message_id=message.id,
             )
             return
-
-        await run_recording_job(client, message, user_id, url, seconds, title, parsed.hostname, "URL", "")
+        await run_recording_job(client, message, message.from_user.id, url, seconds, title, parsed.hostname, "URL", "")
 
     @app.on_message(filters.command("liverecord") & (filters.private | filters.group))
     async def liverecord_command(client, message):
         if not await check_access(client, message, require_rec=True):
             return
-        user_id = message.from_user.id
         parts = (message.text or "").strip().split(maxsplit=3)
         if len(parts) < 4 or not parts[1].isdigit():
-            await message.reply_text(
-                '<tg-emoji emoji-id="5890744068203352126">📷</tg-emoji> Stream Recording\n\n'
-                "Usage:\n/liverecord CHANNEL_ID HH:MM:SS Title",
-                parse_mode=ParseMode.HTML,
+            await send_styled_text(
+                client,
+                message.chat.id,
+                '<tg-emoji emoji-id="5890744068203352126">📷</tg-emoji> Usage: <code>/liverecord CHANNEL_ID HH:MM:SS Title</code>',
+                reply_to_message_id=message.id,
             )
             return
-
         channel_id = int(parts[1])
         title = _safe_title(parts[3])
         try:
             seconds = _parse_duration(parts[2], max_seconds=MAX_RECORD_SECONDS)
         except ValueError:
-            await message.reply_text(
-                '<tg-emoji emoji-id="5465665476971471368">❌</tg-emoji> Invalid duration. Use <code>HH:MM:SS</code> (max <code>24:00:00</code>).',
-                parse_mode=ParseMode.HTML,
+            await send_styled_text(
+                client,
+                message.chat.id,
+                '<tg-emoji emoji-id="5465665476971471368">❌</tg-emoji> Invalid duration.',
+                reply_to_message_id=message.id,
             )
             return
-
         channel = _get_channel(channel_id)
         if not channel:
-            await message.reply_text(
+            await send_styled_text(
+                client,
+                message.chat.id,
                 f'<tg-emoji emoji-id="5465665476971471368">❌</tg-emoji> Channel ID <code>{channel_id}</code> not found.',
-                parse_mode=ParseMode.HTML,
+                reply_to_message_id=message.id,
             )
             return
-
         await run_recording_job(
-            client, message, user_id, channel["stream_url"], seconds, title,
+            client, message, message.from_user.id, channel["stream_url"], seconds, title,
             channel["name"], channel["id"], channel["headers"] or "",
         )
 
@@ -1007,35 +1087,23 @@ def create_bot() -> Client:
     async def add_playlist_cmd(client, message):
         user = message.from_user
         if not user or not is_admin(user.id):
-            await message.reply_text(
-                '<tg-emoji emoji-id="5240241223632954241">🚫</tg-emoji> Only admins can import a playlist.',
-                parse_mode=ParseMode.HTML,
-            )
+            await send_styled_text(client, message.chat.id, '<tg-emoji emoji-id="5240241223632954241">🚫</tg-emoji> Admin only.', reply_to_message_id=message.id)
             return
         args = (message.text or "").split(maxsplit=1)
         if len(args) < 2:
-            await message.reply_text("Usage: <code>/addplaylist https://example.com/list.m3u</code>", parse_mode=ParseMode.HTML)
+            await send_styled_text(client, message.chat.id, "Usage: <code>/addplaylist URL</code>", reply_to_message_id=message.id)
             return
         url = args[1].strip()
-        if urlparse(url).scheme not in ("http", "https"):
-            await message.reply_text(
-                '<tg-emoji emoji-id="5465665476971471368">❌</tg-emoji> Enter a valid HTTP/HTTPS M3U or M3U8 URL.',
-                parse_mode=ParseMode.HTML,
-            )
-            return
-        status = await message.reply_text(
-            '<tg-emoji emoji-id="5231012545799666522">🔍</tg-emoji> Importing M3U/M3U8 channel list...',
-            parse_mode=ParseMode.HTML,
-        )
+        status = await send_styled_text(client, message.chat.id, '<tg-emoji emoji-id="5231012545799666522">🔍</tg-emoji> Importing...', reply_to_message_id=message.id)
         try:
             content = await asyncio.to_thread(_fetch_playlist, url)
             channels = _parse_m3u(content, url)
             if not channels:
-                raise RuntimeError("No channel entries found in the playlist.")
+                raise RuntimeError("No channel entries found.")
             title = urlparse(url).hostname or "M3U Playlist"
             playlist_id = _save_playlist(title, url, user.id)
             count = _replace_channels(playlist_id, channels)
-            await _safe_edit_html(
+            await edit_styled_text(
                 client,
                 status,
                 f'<tg-emoji emoji-id="5895231943955451762">✅</tg-emoji> <b>Playlist imported</b>\n'
@@ -1044,11 +1112,7 @@ def create_bot() -> Client:
                 f'<tg-emoji emoji-id="5839354140261619193">🛜</tg-emoji> Channels: <code>{count}</code>',
             )
         except Exception as exc:
-            await _safe_edit_html(
-                client,
-                status,
-                f'<tg-emoji emoji-id="5465665476971471368">❌</tg-emoji> Import failed: <code>{html.escape(str(exc)[:300])}</code>',
-            )
+            await edit_styled_text(client, status, f'<tg-emoji emoji-id="5465665476971471368">❌</tg-emoji> <code>{html.escape(str(exc)[:300])}</code>')
 
     @app.on_message(filters.command("Channel_list") & (filters.private | filters.group))
     async def channel_list_cmd(client, message):
@@ -1056,91 +1120,83 @@ def create_bot() -> Client:
             return
         parts = (message.text or "").split(maxsplit=1)
         if len(parts) < 2 or not parts[1].strip():
-            await message.reply_text(
-                '<tg-emoji emoji-id="5231012545799666522">🔍</tg-emoji> <b>Search channels</b>\nUsage: <code>/Channel_list NAME</code>',
-                parse_mode=ParseMode.HTML,
-            )
+            await send_styled_text(client, message.chat.id, '<tg-emoji emoji-id="5231012545799666522">🔍</tg-emoji> Usage: <code>/Channel_list NAME</code>', reply_to_message_id=message.id)
             return
         query = parts[1].strip()
         rows = _search_channels(query)
         if not rows:
-            await message.reply_text(
-                '<tg-emoji emoji-id="5231012545799666522">🔍</tg-emoji> No matching channels.',
-                parse_mode=ParseMode.HTML,
-            )
+            await send_styled_text(client, message.chat.id, '<tg-emoji emoji-id="5231012545799666522">🔍</tg-emoji> No matching channels.', reply_to_message_id=message.id)
             return
         token = secrets.token_hex(4)
-        CHANNEL_LIST_SESSIONS[token] = {
-            "user_id": message.from_user.id,
-            "query": query,
-            "rows": rows,
-            "created": time.time(),
-        }
+        CHANNEL_LIST_SESSIONS[token] = {"user_id": message.from_user.id, "query": query, "rows": rows, "created": time.time()}
         total_pages = max(1, (len(rows) + CHANNELS_PER_PAGE - 1) // CHANNELS_PER_PAGE)
-        await message.reply_text(
+        await send_styled_text(
+            client,
+            message.chat.id,
             f'<tg-emoji emoji-id="5231012545799666522">🔍</tg-emoji> Channels matching: <code>{html.escape(query)}</code>\n'
             f'<tg-emoji emoji-id="5839354140261619193">🛜</tg-emoji> Found: <code>{len(rows)}</code>\nPage 1/{total_pages}',
-            parse_mode=ParseMode.HTML,
             reply_markup=_channel_list_keyboard(token, rows, 0),
+            reply_to_message_id=message.id,
         )
 
     @app.on_message(filters.command("addpremium") & (filters.private | filters.group))
     async def add_premium_cmd(client, message):
         user = message.from_user
         if not user or not is_admin(user.id):
-            await message.reply_text('<tg-emoji emoji-id="5240241223632954241">🚫</tg-emoji> Admin only.', parse_mode=ParseMode.HTML)
+            await send_styled_text(client, message.chat.id, '<tg-emoji emoji-id="5240241223632954241">🚫</tg-emoji> Admin only.', reply_to_message_id=message.id)
             return
         parts = (message.text or "").split()
         if len(parts) != 3 or not parts[1].isdigit() or not parts[2].isdigit():
-            await message.reply_text("Usage: <code>/addpremium USER_ID DAYS</code>", parse_mode=ParseMode.HTML)
+            await send_styled_text(client, message.chat.id, "Usage: <code>/addpremium USER_ID DAYS</code>", reply_to_message_id=message.id)
             return
-        expires_at = add_premium(int(parts[1]), int(parts[2]), user.id)
-        exp_str = time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(expires_at))
-        await message.reply_text(f'<tg-emoji emoji-id="5895231943955451762">✅</tg-emoji> Added. Expires: <code>{exp_str}</code>', parse_mode=ParseMode.HTML)
+        exp = time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(add_premium(int(parts[1]), int(parts[2]), user.id)))
+        await send_styled_text(client, message.chat.id, f'<tg-emoji emoji-id="5895231943955451762">✅</tg-emoji> Added. Expires: <code>{exp}</code>', reply_to_message_id=message.id)
 
     @app.on_message(filters.command("removepremium") & (filters.private | filters.group))
     async def remove_premium_cmd(client, message):
         user = message.from_user
         if not user or not is_admin(user.id):
-            await message.reply_text('<tg-emoji emoji-id="5240241223632954241">🚫</tg-emoji> Admin only.', parse_mode=ParseMode.HTML)
+            await send_styled_text(client, message.chat.id, '<tg-emoji emoji-id="5240241223632954241">🚫</tg-emoji> Admin only.', reply_to_message_id=message.id)
             return
         parts = (message.text or "").split()
         if len(parts) != 2 or not parts[1].isdigit():
-            await message.reply_text("Usage: <code>/removepremium USER_ID</code>", parse_mode=ParseMode.HTML)
+            await send_styled_text(client, message.chat.id, "Usage: <code>/removepremium USER_ID</code>", reply_to_message_id=message.id)
             return
         removed = remove_premium(int(parts[1]))
-        await message.reply_text(
+        await send_styled_text(
+            client, message.chat.id,
             '<tg-emoji emoji-id="5895231943955451762">✅</tg-emoji> Removed.' if removed else '<tg-emoji emoji-id="5334544901428229844">ℹ️</tg-emoji> Not found.',
-            parse_mode=ParseMode.HTML,
+            reply_to_message_id=message.id,
         )
 
     @app.on_message(filters.command("addrecpremium") & (filters.private | filters.group))
     async def add_rec_premium_cmd(client, message):
         user = message.from_user
         if not user or not is_admin(user.id):
-            await message.reply_text('<tg-emoji emoji-id="5240241223632954241">🚫</tg-emoji> Admin only.', parse_mode=ParseMode.HTML)
+            await send_styled_text(client, message.chat.id, '<tg-emoji emoji-id="5240241223632954241">🚫</tg-emoji> Admin only.', reply_to_message_id=message.id)
             return
         parts = (message.text or "").split()
         if len(parts) != 2 or not parts[1].isdigit():
-            await message.reply_text("Usage: <code>/addrecpremium USER_ID</code>", parse_mode=ParseMode.HTML)
+            await send_styled_text(client, message.chat.id, "Usage: <code>/addrecpremium USER_ID</code>", reply_to_message_id=message.id)
             return
         add_rec_premium(int(parts[1]), user.id)
-        await message.reply_text('<tg-emoji emoji-id="5895231943955451762">✅</tg-emoji> Recording access granted.', parse_mode=ParseMode.HTML)
+        await send_styled_text(client, message.chat.id, '<tg-emoji emoji-id="5895231943955451762">✅</tg-emoji> Access granted.', reply_to_message_id=message.id)
 
     @app.on_message(filters.command("removerecpremium") & (filters.private | filters.group))
     async def remove_rec_premium_cmd(client, message):
         user = message.from_user
         if not user or not is_admin(user.id):
-            await message.reply_text('<tg-emoji emoji-id="5240241223632954241">🚫</tg-emoji> Admin only.', parse_mode=ParseMode.HTML)
+            await send_styled_text(client, message.chat.id, '<tg-emoji emoji-id="5240241223632954241">🚫</tg-emoji> Admin only.', reply_to_message_id=message.id)
             return
         parts = (message.text or "").split()
         if len(parts) != 2 or not parts[1].isdigit():
-            await message.reply_text("Usage: <code>/removerecpremium USER_ID</code>", parse_mode=ParseMode.HTML)
+            await send_styled_text(client, message.chat.id, "Usage: <code>/removerecpremium USER_ID</code>", reply_to_message_id=message.id)
             return
         removed = remove_rec_premium(int(parts[1]))
-        await message.reply_text(
+        await send_styled_text(
+            client, message.chat.id,
             '<tg-emoji emoji-id="5895231943955451762">✅</tg-emoji> Removed.' if removed else '<tg-emoji emoji-id="5334544901428229844">ℹ️</tg-emoji> Not found.',
-            parse_mode=ParseMode.HTML,
+            reply_to_message_id=message.id,
         )
 
     @app.on_callback_query(_data_prefix_filter("cancel_rec_"), group=-1)
@@ -1155,24 +1211,17 @@ def create_bot() -> Client:
             await callback_query.answer("You can only cancel your own task.", show_alert=True)
             return
         state = ACTIVE_RECORDING_TASKS.get((target_uid, task_id))
-        if not state:
-            try:
-                await callback_query.message.delete()
-            except Exception:
-                pass
-            await callback_query.answer("🛑 Cancelled & deleted!", show_alert=False)
-            return
-        await _force_cancel_state(state)
+        if state:
+            await _force_cancel_state(state)
         try:
             await callback_query.message.delete()
         except Exception:
-            await _safe_edit_html(
-                client,
-                callback_query.message,
+            await edit_styled_text(
+                client, callback_query.message,
                 '<tg-emoji emoji-id="5370675038200541160">⛔️</tg-emoji> <b>Cancelled!</b>',
                 reply_markup=None,
             )
-        await callback_query.answer("🛑 Task cancelled!", show_alert=False)
+        await callback_query.answer("🛑 Cancelled!", show_alert=False)
 
     @app.on_callback_query(_data_prefix_filter("cl|"), group=-1)
     async def channel_list_callback(client, callback_query: CallbackQuery):
@@ -1201,7 +1250,7 @@ def create_bot() -> Client:
             if not 0 <= page < total_pages:
                 await callback_query.answer("Invalid page.", show_alert=True)
                 return
-            await _safe_edit_html(
+            await edit_styled_text(
                 client,
                 callback_query.message,
                 f'<tg-emoji emoji-id="5231012545799666522">🔍</tg-emoji> Channels matching: <code>{html.escape(session["query"])}</code>\n'
@@ -1218,7 +1267,7 @@ def create_bot() -> Client:
                 await callback_query.answer("Channel not found.", show_alert=True)
                 return
             safe_title = re.sub(r"\s+", " ", selected["name"]).strip()[:100]
-            await _safe_edit_html(
+            await edit_styled_text(
                 client,
                 callback_query.message,
                 f'<tg-emoji emoji-id="5895231943955451762">✅</tg-emoji> <b>Selected channel</b>\n'
@@ -1237,5 +1286,5 @@ def create_bot() -> Client:
 
 if __name__ == "__main__":
     bot = create_bot()
-    log.info("Starting standalone recording bot...")
+    log.info("Starting recording bot...")
     bot.run()
